@@ -1,0 +1,15 @@
+# Secrets & local env
+.env
+.env.*
+*.pem
+
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+target/
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
