@@ -1,7 +1,7 @@
 """CLI entry point for regwatch-india.
 
 Usage:
-    python -m src.main [--dry-run] [--limit N]
+    python -m src.main [--source rbi|sebi_ipo] [--dry-run] [--limit N]
 """
 
 from __future__ import annotations
@@ -15,15 +15,32 @@ from typing import Optional, Sequence
 
 from .adapters.base import CircularItem, RegulatorAdapter
 from .adapters.rbi import RBIAdapter
+from .adapters.sebi_ipo import (
+    MAX_PAGES as SEBI_IPO_MAX_PAGES,
+    MAX_PDF_BYTES as SEBI_IPO_MAX_PDF_BYTES,
+    SEBIIPOAdapter,
+)
 from .llm_extractor import LLMExtractor
 from .notifiers.base import Notifier
-from .notifiers.telegram import TelegramNotifier, format_telegram_message
+from .notifiers.telegram import (
+    TelegramNotifier,
+    format_ipo_telegram_message,
+    format_telegram_message,
+)
 from .notifiers.whatsapp import WhatsAppNotifier
-from .pdf_parser import MAX_PAGES, download_pdf, extract_text_from_bytes
+from .pdf_parser import (
+    MAX_PAGES,
+    NotAPdfError,
+    PdfTooLargeError,
+    download_pdf,
+    extract_text_from_bytes,
+)
 from .state import DEFAULT_STATE_PATH, State
 from .verifier import apply_verification
 
 logger = logging.getLogger(__name__)
+
+SUPPORTED_SOURCES = ("rbi", "sebi_ipo")
 
 
 def _load_dotenv() -> None:
@@ -34,24 +51,48 @@ def _load_dotenv() -> None:
     load_dotenv()
 
 
-def build_adapters() -> list[RegulatorAdapter]:
-    """Return all enabled regulator adapters.
+def build_adapters(source: str = "rbi") -> list[RegulatorAdapter]:
+    """Return enabled regulator adapters for the selected source.
 
-    To add SEBI or FSSAI, implement a ``RegulatorAdapter`` subclass and append
-    an instance here.
+    ``rbi`` polls RBI circular notifications; ``sebi_ipo`` polls SEBI Public
+    Issues (IPO) filings. To add another regulator, implement a
+    ``RegulatorAdapter`` subclass and extend this switch.
     """
-    return [RBIAdapter()]
+    if source == "rbi":
+        return [RBIAdapter()]
+    if source == "sebi_ipo":
+        return [SEBIIPOAdapter()]
+    raise ValueError(f"Unsupported source {source!r}; expected one of {SUPPORTED_SOURCES}")
 
 
-def build_notifiers() -> list[Notifier]:
+def build_notifiers(source: str = "rbi", dry_run: bool = False) -> list[Notifier]:
     """Build configured notifiers (WhatsApp remains disabled by default)."""
     notifiers: list[Notifier] = []
 
-    telegram = TelegramNotifier()
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if source == "sebi_ipo":
+        chat_id = os.getenv("TELEGRAM_IPO_CHAT_ID", "").strip()
+        if not chat_id and dry_run:
+            # Only previews may fall back to the general chat id; live IPO
+            # alerts must never leak into the RBI channel.
+            chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+        telegram = TelegramNotifier(
+            token=token,
+            chat_id=chat_id,
+            formatter=format_ipo_telegram_message,
+        )
+    else:
+        telegram = TelegramNotifier(token=token)
+
     if telegram.configured:
         notifiers.append(telegram)
     else:
-        logger.warning("Telegram notifier not configured (missing token/chat id)")
+        if source == "sebi_ipo":
+            logger.warning(
+                "Telegram IPO notifier not configured (missing token or TELEGRAM_IPO_CHAT_ID)"
+            )
+        else:
+            logger.warning("Telegram notifier not configured (missing token/chat id)")
 
     whatsapp = WhatsAppNotifier()
     if whatsapp.enabled:
@@ -65,21 +106,39 @@ def process_circular(
     extractor: LLMExtractor,
     notifiers: Sequence[Notifier],
     dry_run: bool,
+    source: str = "rbi",
 ) -> tuple[bool, str]:
-    """Process one circular.
+    """Process one circular or filing.
 
     Returns ``(handled, status)`` where ``handled`` means the item reached a
     terminal outcome (alert delivered, or permanent skip such as a scanned
     PDF) and may be recorded in state. Transient failures return ``False`` so
     the circular is retried on the next run.
     """
+    max_pages = SEBI_IPO_MAX_PAGES if source == "sebi_ipo" else MAX_PAGES
+    download_kwargs: dict[str, int] = {}
+    if source == "sebi_ipo":
+        download_kwargs["max_bytes"] = SEBI_IPO_MAX_PDF_BYTES
+
     try:
-        pdf_bytes = download_pdf(item.pdf_url)
+        pdf_bytes = download_pdf(item.pdf_url, **download_kwargs)
+    except PdfTooLargeError as exc:
+        logger.warning(
+            "Skipping %r: PDF exceeds conservative size limit (%s)", item.title, exc
+        )
+        return True, "skipped_too_large"
+    except NotAPdfError as exc:
+        logger.warning(
+            "Skipping %r: download URL returned HTML instead of a PDF (%s)",
+            item.title,
+            exc,
+        )
+        return False, "not_pdf"
     except Exception as exc:
         logger.warning("Skipping %r: PDF download failed (%s)", item.title, exc)
         return False, "download_failed"
 
-    raw_text = extract_text_from_bytes(pdf_bytes, max_pages=MAX_PAGES)
+    raw_text = extract_text_from_bytes(pdf_bytes, max_pages=max_pages)
     if not raw_text.strip():
         logger.warning("Skipping %r: PDF has no extractable text (empty/scanned)", item.title)
         return True, "skipped_no_text"
@@ -100,9 +159,24 @@ def process_circular(
         )
     summary["title"] = summary.get("title") or item.title
     summary["regulator"] = item.regulator
+    summary["source"] = source
+    summary["filing_date"] = item.date
+    metadata = item.metadata or {}
+    summary["metadata"] = metadata
+    if item.company_name:
+        summary["company_name"] = summary.get("company_name") or item.company_name
+    if item.filing_type:
+        summary["filing_type"] = summary.get("filing_type") or item.filing_type
+    if metadata.get("full_filing_url"):
+        summary["full_filing_url"] = metadata["full_filing_url"]
+    if metadata.get("abridged_url"):
+        summary["abridged_pdf_url"] = metadata["abridged_url"]
 
     if dry_run:
-        print(format_telegram_message(summary, item.pdf_url))
+        if source == "sebi_ipo":
+            print(format_ipo_telegram_message(summary, item.pdf_url))
+        else:
+            print(format_telegram_message(summary, item.pdf_url))
         print()
         print("=" * 72)
         print()
@@ -143,24 +217,38 @@ def run(
     adapters: Optional[Sequence[RegulatorAdapter]] = None,
     extractor: Optional[LLMExtractor] = None,
     notifiers: Optional[Sequence[Notifier]] = None,
+    source: str = "rbi",
 ) -> int:
     """Run one polling cycle. Returns a process exit code."""
     _load_dotenv()
 
+    if source not in SUPPORTED_SOURCES:
+        raise ValueError(f"Unsupported source {source!r}; expected one of {SUPPORTED_SOURCES}")
+
     state_file = Path(state_path) if state_path is not None else DEFAULT_STATE_PATH
     state = State.load(state_file)
-    adapters = list(adapters) if adapters is not None else build_adapters()
-    extractor = extractor or LLMExtractor()
-    notifiers = list(notifiers) if notifiers is not None else ([] if dry_run else build_notifiers())
+    adapters = list(adapters) if adapters is not None else build_adapters(source)
+    if extractor is None:
+        profile = "sebi_ipo" if source == "sebi_ipo" else "rbi"
+        extractor = LLMExtractor(profile=profile)
+    if notifiers is None:
+        notifiers = build_notifiers(source=source, dry_run=dry_run)
+    else:
+        notifiers = list(notifiers)
 
     if limit is not None and limit <= 0:
         logger.info("Limit is %s; nothing to process", limit)
         return 0
 
     if not dry_run and not notifiers:
-        logger.error(
-            "No notifiers configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."
-        )
+        if source == "sebi_ipo":
+            logger.error(
+                "No notifiers configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_IPO_CHAT_ID."
+            )
+        else:
+            logger.error(
+                "No notifiers configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."
+            )
         return 1
 
     attempted = 0
@@ -186,7 +274,9 @@ def run(
             attempted += 1
             seen_this_run.add(key)
 
-            handled, status = process_circular(item, extractor, notifiers, dry_run)
+            handled, status = process_circular(
+                item, extractor, notifiers, dry_run, source=source
+            )
             logger.info("Circular %r -> %s", item.title, status)
 
             if dry_run:
@@ -220,6 +310,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Monitor Indian regulatory circulars and send verified alerts.",
     )
     parser.add_argument(
+        "--source",
+        choices=SUPPORTED_SOURCES,
+        default="rbi",
+        help="Regulator/source to poll (default: rbi).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print formatted alerts to stdout without sending or updating state.",
@@ -241,7 +337,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = build_arg_parser().parse_args(argv)
     try:
-        return run(dry_run=args.dry_run, limit=args.limit)
+        return run(dry_run=args.dry_run, limit=args.limit, source=args.source)
     except Exception:
         logger.exception("Unexpected fatal error")
         return 1

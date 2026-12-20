@@ -15,6 +15,7 @@ from urllib3.util.retry import Retry
 logger = logging.getLogger(__name__)
 
 MAX_PAGES = 10
+MAX_DOWNLOAD_CHUNK = 64 * 1024
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -42,18 +43,85 @@ def _build_pdf_session(max_retries: int = 3) -> requests.Session:
     return session
 
 
+class PdfTooLargeError(RuntimeError):
+    """Raised when a PDF exceeds the configured byte limit."""
+
+
+class NotAPdfError(RuntimeError):
+    """Raised when a download URL returns HTML instead of a PDF."""
+
+
+def _looks_like_html(content_type: str, payload: bytes) -> bool:
+    content_type_lower = (content_type or "").lower()
+    if "text/html" in content_type_lower or "application/xhtml" in content_type_lower:
+        return True
+    head = (payload or b"")[:512].lstrip().lower()
+    return head.startswith((b"<!doctype html", b"<html", b"<!doc"))
+
+
 def download_pdf(
     url: str,
     timeout: int = 45,
     session: requests.Session | None = None,
     max_retries: int = 3,
+    max_bytes: int | None = None,
 ) -> bytes:
-    """Download a PDF document, raising on HTTP/network failure."""
+    """Download a PDF document, raising on HTTP/network failure.
+
+    When ``max_bytes`` is provided the response is streamed and aborted as
+    soon as the limit is exceeded (or Content-Length already exceeds it).
+    """
     client = session or _build_pdf_session(max_retries)
     headers = {"Accept": "application/pdf,application/octet-stream,*/*"}
-    response = client.get(url, timeout=timeout, headers=headers)
-    response.raise_for_status()
-    return response.content
+
+    if max_bytes is None:
+        response = client.get(url, timeout=timeout, headers=headers)
+        response.raise_for_status()
+        content_type = response.headers.get("Content-Type", "")
+        content = response.content
+        if _looks_like_html(content_type, content):
+            raise NotAPdfError(
+                f"URL returned HTML ({content_type or 'no content-type'}) instead of a PDF"
+            )
+        return content
+
+    response = client.get(url, timeout=timeout, headers=headers, stream=True)
+    try:
+        response.raise_for_status()
+        content_type = response.headers.get("Content-Type", "")
+        if _looks_like_html(content_type, b""):
+            raise NotAPdfError(
+                f"URL returned HTML ({content_type}) instead of a PDF"
+            )
+        content_length = response.headers.get("Content-Length")
+        if content_length:
+            try:
+                if int(content_length) > max_bytes:
+                    raise PdfTooLargeError(
+                        f"PDF Content-Length {content_length} exceeds limit {max_bytes} bytes"
+                    )
+            except ValueError:
+                pass
+
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=MAX_DOWNLOAD_CHUNK):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise PdfTooLargeError(
+                    f"PDF download exceeded limit of {max_bytes} bytes"
+                )
+            chunks.append(chunk)
+        content = b"".join(chunks)
+        if _looks_like_html(content_type, content):
+            raise NotAPdfError(
+                f"URL returned HTML ({content_type or 'no content-type'}) instead of a PDF"
+            )
+        return content
+    finally:
+        response.close()
 
 
 def extract_text_from_bytes(pdf_bytes: bytes, max_pages: int = MAX_PAGES) -> str:

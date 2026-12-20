@@ -1,9 +1,10 @@
 """Multi-provider LLM extraction with automatic failover.
 
-Provider order: Groq -> Gemini -> OpenRouter. Each provider returns strict JSON
-with the fields: title, regulator, effective_date, who_is_impacted,
-key_changes (3 concise bullets), numbers_mentioned (verbatim amounts,
-percentages, and dates from the circular).
+Provider order: Groq -> Gemini -> OpenRouter. Each provider returns strict JSON.
+The default ``rbi`` profile extracts RBI circular summaries (title, regulator,
+effective_date, who_is_impacted, key_changes, numbers_mentioned). The
+``sebi_ipo`` profile uses the IPO offer-document schema from
+``src/prompts/ipo_prompt.py``.
 """
 
 from __future__ import annotations
@@ -17,10 +18,16 @@ from typing import Any, Optional
 import requests
 
 from .adapters.base import CircularItem
+from .prompts.ipo_prompt import (
+    IPO_SYSTEM_PROMPT,
+    build_ipo_user_prompt,
+    validate_ipo_extraction,
+)
 
 logger = logging.getLogger(__name__)
 
 MAX_PDF_TEXT_CHARS = 16000
+SUPPORTED_PROFILES = ("rbi", "sebi_ipo")
 
 SYSTEM_PROMPT = """You are a factual regulatory analyst extracting summaries of Indian regulatory circulars.
 
@@ -155,27 +162,21 @@ def validate_extraction(
 
 
 class LLMExtractor:
-    """Failover LLM client: OpenRouter -> Groq -> Gemini."""
+    """Failover LLM client: Groq -> Gemini -> OpenRouter."""
 
-    def __init__(self, timeout: int = 60) -> None:
+    def __init__(self, timeout: int = 60, profile: str = "rbi") -> None:
+        if profile not in SUPPORTED_PROFILES:
+            raise ValueError(
+                f"Unknown extraction profile {profile!r}; expected one of {SUPPORTED_PROFILES}"
+            )
+        self.profile = profile
+        self.system_prompt = IPO_SYSTEM_PROMPT if profile == "sebi_ipo" else SYSTEM_PROMPT
         self.timeout = timeout
         self.providers = self._build_providers()
 
     @staticmethod
     def _build_providers() -> list[dict[str, str]]:
         providers: list[dict[str, str]] = []
-
-        openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-        if openrouter_key:
-            providers.append(
-                {
-                    "name": "openrouter",
-                    "api_key": openrouter_key,
-                    "model": os.getenv(
-                        "OPENROUTER_MODEL", "openrouter/free"
-                    ).strip(),
-                }
-            )
 
         groq_key = os.getenv("GROQ_API_KEY", "").strip()
         if groq_key:
@@ -197,6 +198,18 @@ class LLMExtractor:
                 }
             )
 
+        openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        if openrouter_key:
+            providers.append(
+                {
+                    "name": "openrouter",
+                    "api_key": openrouter_key,
+                    "model": os.getenv(
+                        "OPENROUTER_MODEL", "openrouter/free"
+                    ).strip(),
+                }
+            )
+
         return providers
 
     def extract(self, item: CircularItem, pdf_text: str) -> dict[str, Any]:
@@ -206,7 +219,10 @@ class LLMExtractor:
                 "No LLM API keys configured (GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY)"
             )
 
-        user_prompt = self._build_user_prompt(item, pdf_text)
+        if self.profile == "sebi_ipo":
+            user_prompt = build_ipo_user_prompt(item, pdf_text)
+        else:
+            user_prompt = self._build_user_prompt(item, pdf_text)
         errors: list[str] = []
 
         for provider in self.providers:
@@ -214,6 +230,12 @@ class LLMExtractor:
             try:
                 raw_content = self._call_provider(provider, user_prompt)
                 parsed = parse_json_response(raw_content)
+                if self.profile == "sebi_ipo":
+                    return validate_ipo_extraction(
+                        parsed,
+                        fallback_company_name=item.company_name or item.title,
+                        fallback_filing_type=item.filing_type or "",
+                    )
                 return validate_extraction(
                     parsed,
                     fallback_title=item.title,
@@ -279,7 +301,7 @@ class LLMExtractor:
         payload = {
             "model": provider["model"],
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": getattr(self, "system_prompt", SYSTEM_PROMPT)},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.1,
@@ -303,7 +325,9 @@ class LLMExtractor:
             f"{provider['model']}:generateContent"
         )
         payload = {
-            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "systemInstruction": {
+                "parts": [{"text": getattr(self, "system_prompt", SYSTEM_PROMPT)}]
+            },
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             "generationConfig": {
                 "temperature": 0.1,

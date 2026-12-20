@@ -9,7 +9,7 @@ from typing import Optional
 
 @dataclass(frozen=True)
 class CircularItem:
-    """A single regulatory circular discovered by an adapter."""
+    """A single regulatory circular or filing discovered by an adapter."""
 
     regulator: str
     title: str
@@ -17,6 +17,10 @@ class CircularItem:
     pdf_url: str
     detail_url: Optional[str] = None
     file_size: Optional[str] = None
+    # Optional structured fields used by filing-oriented adapters (e.g. SEBI IPO).
+    company_name: Optional[str] = None
+    filing_type: Optional[str] = None
+    metadata: Optional[dict[str, str]] = None
 
 
 class RegulatorAdapter(ABC):
